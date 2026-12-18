@@ -1,0 +1,89 @@
+name: Verify Worker Kit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax check worker.js and wrangler.jsonc
+        run: |
+          node --check worker.js
+          node -e 'const fs = require("fs"); const cfg = JSON.parse(fs.readFileSync("wrangler.jsonc", "utf8")); if (cfg.main !== "worker.js" || !Array.isArray(cfg.d1_databases) || cfg.d1_databases[0].binding !== "DB") throw new Error("Invalid wrangler.jsonc");'
+      - name: Validate D1 schema.sql with SQLite
+        run: |
+          python3 -c 'import sqlite3, pathlib; conn = sqlite3.connect(":memory:"); conn.executescript(pathlib.Path("schema.sql").read_text(encoding="utf-8")); tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type="table"")}; assert {"licenses", "license_instances"}.issubset(tables), tables; print("SCHEMA_OK", sorted(tables))'
+      - name: Inline Ed25519 activate-validate-deactivate parity smoke test
+        run: |
+          node --input-type=module -e '
+          import assert from "node:assert/strict";
+          import worker from "./worker.js";
+          const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+          const privJwk = JSON.stringify(await crypto.subtle.exportKey("jwk", kp.privateKey));
+          const state = {
+            licenses: [{ id: 1, license_key: "LS-CI-KEY", status: "inactive", activation_limit: 2, activation_usage: 0, product_name: "Demo", created_at: "2026-12-18T00:00:00Z", expires_at: null }],
+            instances: []
+          };
+          const db = {
+            prepare(sql) {
+              return {
+                bind(...args) {
+                  return {
+                    async first() {
+                      if (sql.includes("FROM licenses")) return state.licenses.find((r) => r.license_key === args[0]) || null;
+                      if (sql.includes("FROM license_instances")) return state.instances.find((r) => r.license_id === args[0] && r.instance_id === args[1]) || null;
+                      return null;
+                    },
+                    async run() {
+                      if (sql.startsWith("INSERT INTO license_instances")) {
+                        state.instances.push({ instance_id: args[0], license_id: args[1], name: args[2], created_at: args[3] });
+                        return { meta: { changes: 1 } };
+                      }
+                      if (sql.startsWith("UPDATE licenses SET activation_usage = activation_usage + 1")) {
+                        const l = state.licenses.find((r) => r.id === args[0]);
+                        l.activation_usage += 1; l.status = "active";
+                        return { meta: { changes: 1 } };
+                      }
+                      if (sql.startsWith("DELETE FROM license_instances")) {
+                        const before = state.instances.length;
+                        state.instances = state.instances.filter((r) => !(r.license_id === args[0] && r.instance_id === args[1]));
+                        return { meta: { changes: before - state.instances.length } };
+                      }
+                      if (sql.startsWith("UPDATE licenses SET activation_usage = ?")) {
+                        const l = state.licenses.find((r) => r.id === args[2]);
+                        l.activation_usage = args[0]; l.status = args[1];
+                        return { meta: { changes: 1 } };
+                      }
+                      return { meta: { changes: 0 } };
+                    }
+                  };
+                }
+              };
+            },
+            async batch(stmts) {
+              for (const s of stmts) await s.run();
+            }
+          };
+          const env = { DB: db, ED25519_PRIVATE_KEY_JWK: privJwk };
+          const h = await worker.fetch(new Request("https://lic.example/health"), env);
+          assert.equal(h.status, 200);
+          const act = await (await worker.fetch(new Request("https://lic.example/v1/licenses/activate", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "license_key=LS-CI-KEY&instance_name=Mac1" }), env)).json();
+          assert.equal(act.activated, true);
+          assert.ok(act.signature && act.instance.id);
+          const sigBytes = Buffer.from(act.signature.replaceAll("-", "+").replaceAll("_", "/"), "base64");
+          const verified = await crypto.subtle.verify("Ed25519", kp.publicKey, sigBytes, new TextEncoder().encode(JSON.stringify(act.proof)));
+          assert.equal(verified, true);
+          const val = await (await worker.fetch(new Request("https://lic.example/v1/licenses/validate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ license_key: "LS-CI-KEY", instance_id: act.instance.id }) }), env)).json();
+          assert.equal(val.valid, true);
+          const deact = await (await worker.fetch(new Request("https://lic.example/v1/licenses/deactivate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ license_key: "LS-CI-KEY", instance_id: act.instance.id }) }), env)).json();
+          assert.equal(deact.deactivated, true);
+          assert.equal(deact.license_key.activation_usage, 0);
+          console.log("ED25519_PARITY_OK");
+          '
