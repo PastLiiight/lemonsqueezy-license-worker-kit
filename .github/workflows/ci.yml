@@ -16,15 +16,32 @@ jobs:
       - name: Syntax check worker.js and wrangler.jsonc
         run: |
           node --check worker.js
-          node -e 'const fs = require("fs"); const cfg = JSON.parse(fs.readFileSync("wrangler.jsonc", "utf8")); if (cfg.main !== "worker.js" || !Array.isArray(cfg.d1_databases) || cfg.d1_databases[0].binding !== "DB") throw new Error("Invalid wrangler.jsonc");'
+          node <<'JS'
+          const fs = require("fs");
+          const cfg = JSON.parse(fs.readFileSync("wrangler.jsonc", "utf8"));
+          if (cfg.main !== "worker.js" || !Array.isArray(cfg.d1_databases) || cfg.d1_databases[0].binding !== "DB") {
+            throw new Error("Invalid wrangler.jsonc");
+          }
+          console.log("WRANGLER_CONFIG_OK");
+          JS
       - name: Validate D1 schema.sql with SQLite
         run: |
-          python3 -c 'import sqlite3, pathlib; conn = sqlite3.connect(":memory:"); conn.executescript(pathlib.Path("schema.sql").read_text(encoding="utf-8")); tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type="table"")}; assert {"licenses", "license_instances"}.issubset(tables), tables; print("SCHEMA_OK", sorted(tables))'
+          python3 <<'PY'
+          import pathlib
+          import sqlite3
+
+          conn = sqlite3.connect(":memory:")
+          conn.executescript(pathlib.Path("schema.sql").read_text(encoding="utf-8"))
+          tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+          assert {"licenses", "license_instances"}.issubset(tables), tables
+          print("SCHEMA_OK", sorted(tables))
+          PY
       - name: Inline Ed25519 activate-validate-deactivate parity smoke test
         run: |
-          node --input-type=module -e '
+          node --input-type=module <<'MJS'
           import assert from "node:assert/strict";
           import worker from "./worker.js";
+
           const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
           const privJwk = JSON.stringify(await crypto.subtle.exportKey("jwk", kp.privateKey));
           const state = {
@@ -48,7 +65,8 @@ jobs:
                       }
                       if (sql.startsWith("UPDATE licenses SET activation_usage = activation_usage + 1")) {
                         const l = state.licenses.find((r) => r.id === args[0]);
-                        l.activation_usage += 1; l.status = "active";
+                        l.activation_usage += 1;
+                        l.status = "active";
                         return { meta: { changes: 1 } };
                       }
                       if (sql.startsWith("DELETE FROM license_instances")) {
@@ -58,7 +76,8 @@ jobs:
                       }
                       if (sql.startsWith("UPDATE licenses SET activation_usage = ?")) {
                         const l = state.licenses.find((r) => r.id === args[2]);
-                        l.activation_usage = args[0]; l.status = args[1];
+                        l.activation_usage = args[0];
+                        l.status = args[1];
                         return { meta: { changes: 1 } };
                       }
                       return { meta: { changes: 0 } };
@@ -86,4 +105,4 @@ jobs:
           assert.equal(deact.deactivated, true);
           assert.equal(deact.license_key.activation_usage, 0);
           console.log("ED25519_PARITY_OK");
-          '
+          MJS
