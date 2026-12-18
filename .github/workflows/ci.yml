@@ -36,7 +36,7 @@ jobs:
           assert {"licenses", "license_instances"}.issubset(tables), tables
           print("SCHEMA_OK", sorted(tables))
           PY
-      - name: Inline Ed25519 activate-validate-deactivate parity smoke test
+      - name: Inline Ed25519 parity, CORS 204, concurrency and edge-case test
         run: |
           node --input-type=module <<'MJS'
           import assert from "node:assert/strict";
@@ -45,8 +45,15 @@ jobs:
           const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
           const privJwk = JSON.stringify(await crypto.subtle.exportKey("jwk", kp.privateKey));
           const state = {
-            licenses: [{ id: 1, license_key: "LS-CI-KEY", status: "inactive", activation_limit: 2, activation_usage: 0, product_name: "Demo", created_at: "2026-12-18T00:00:00Z", expires_at: null }],
-            instances: []
+            licenses: [
+              { id: 1, license_key: "LS-CI-KEY", status: "inactive", activation_limit: 2, activation_usage: 0, product_name: "Demo", created_at: "2026-12-18T00:00:00Z", expires_at: null },
+              { id: 2, license_key: "LS-1SEAT", status: "inactive", activation_limit: 1, activation_usage: 0, product_name: "Demo", created_at: "2026-12-18T00:00:00Z", expires_at: null },
+              { id: 3, license_key: "LS-DISABLED", status: "disabled", activation_limit: 3, activation_usage: 1, product_name: "Demo", created_at: "2026-12-18T00:00:00Z", expires_at: null },
+              { id: 4, license_key: "LS-EXPIRED", status: "active", activation_limit: 3, activation_usage: 0, product_name: "Demo", created_at: "2025-01-01T00:00:00Z", expires_at: "2026-01-01T00:00:00Z" }
+            ],
+            instances: [
+              { instance_id: "inst-dis-1", license_id: 3, name: "OldMac", created_at: "2026-12-18T00:00:00Z" }
+            ]
           };
           const db = {
             prepare(sql) {
@@ -54,9 +61,19 @@ jobs:
                 bind(...args) {
                   return {
                     async first() {
-                      if (sql.includes("FROM licenses")) return state.licenses.find((r) => r.license_key === args[0]) || null;
-                      if (sql.includes("FROM license_instances")) return state.instances.find((r) => r.license_id === args[0] && r.instance_id === args[1]) || null;
-                      return null;
+                      let snap = null;
+                      if (sql.includes("FROM licenses WHERE license_key")) {
+                        const row = state.licenses.find((r) => r.license_key === args[0]);
+                        snap = row ? { ...row } : null;
+                      } else if (sql.includes("FROM licenses WHERE id")) {
+                        const row = state.licenses.find((r) => r.id === args[0]);
+                        snap = row ? { ...row } : null;
+                      } else if (sql.includes("FROM license_instances")) {
+                        const inst = state.instances.find((r) => r.license_id === args[0] && r.instance_id === args[1]);
+                        snap = inst ? { ...inst } : null;
+                      }
+                      await new Promise((r) => setTimeout(r, 5));
+                      return snap;
                     },
                     async run() {
                       if (sql.startsWith("INSERT INTO license_instances")) {
@@ -65,19 +82,23 @@ jobs:
                       }
                       if (sql.startsWith("UPDATE licenses SET activation_usage = activation_usage + 1")) {
                         const l = state.licenses.find((r) => r.id === args[0]);
-                        l.activation_usage += 1;
-                        l.status = "active";
-                        return { meta: { changes: 1 } };
+                        if (l && l.status !== "disabled" && (l.activation_limit === 0 || l.activation_usage < l.activation_limit)) {
+                          l.activation_usage += 1;
+                          l.status = "active";
+                          return { meta: { changes: 1 } };
+                        }
+                        return { meta: { changes: 0 } };
                       }
                       if (sql.startsWith("DELETE FROM license_instances")) {
                         const before = state.instances.length;
                         state.instances = state.instances.filter((r) => !(r.license_id === args[0] && r.instance_id === args[1]));
                         return { meta: { changes: before - state.instances.length } };
                       }
-                      if (sql.startsWith("UPDATE licenses SET activation_usage = ?")) {
-                        const l = state.licenses.find((r) => r.id === args[2]);
-                        l.activation_usage = args[0];
-                        l.status = args[1];
+                      if (sql.includes("CASE WHEN status = 'disabled'")) {
+                        const l = state.licenses.find((r) => r.id === args[0]);
+                        const nextU = Math.max(0, l.activation_usage - 1);
+                        l.activation_usage = nextU;
+                        if (l.status !== "disabled" && nextU <= 0) l.status = "inactive";
                         return { meta: { changes: 1 } };
                       }
                       return { meta: { changes: 0 } };
@@ -85,14 +106,18 @@ jobs:
                   };
                 }
               };
-            },
-            async batch(stmts) {
-              for (const s of stmts) await s.run();
             }
           };
           const env = { DB: db, ED25519_PRIVATE_KEY_JWK: privJwk };
+          const opt = await worker.fetch(new Request("https://lic.example/v1/licenses/activate", { method: "OPTIONS" }), env);
+          assert.equal(opt.status, 204);
+          assert.equal(opt.headers.get("Access-Control-Allow-Origin"), "*");
           const h = await worker.fetch(new Request("https://lic.example/health"), env);
           assert.equal(h.status, 200);
+          const m405 = await worker.fetch(new Request("https://lic.example/v1/licenses/activate", { method: "GET" }), env);
+          assert.equal(m405.status, 405);
+          const badJson = await worker.fetch(new Request("https://lic.example/v1/licenses/activate", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{bad" }), env);
+          assert.equal(badJson.status, 400);
           const act = await (await worker.fetch(new Request("https://lic.example/v1/licenses/activate", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "license_key=LS-CI-KEY&instance_name=Mac1" }), env)).json();
           assert.equal(act.activated, true);
           assert.ok(act.signature && act.instance.id);
@@ -104,5 +129,13 @@ jobs:
           const deact = await (await worker.fetch(new Request("https://lic.example/v1/licenses/deactivate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ license_key: "LS-CI-KEY", instance_id: act.instance.id }) }), env)).json();
           assert.equal(deact.deactivated, true);
           assert.equal(deact.license_key.activation_usage, 0);
-          console.log("ED25519_PARITY_OK");
+          const race = await Promise.all([1, 2, 3, 4].map((i) => worker.fetch(new Request("https://lic.example/v1/licenses/activate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ license_key: "LS-1SEAT", instance_name: "M" + i }) }), env)));
+          assert.equal(race.filter((r) => r.status === 200).length, 1);
+          const disDeact = await (await worker.fetch(new Request("https://lic.example/v1/licenses/deactivate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ license_key: "LS-DISABLED", instance_id: "inst-dis-1" }) }), env)).json();
+          assert.equal(disDeact.deactivated, true);
+          assert.equal(disDeact.license_key.status, "disabled");
+          const expVal = await (await worker.fetch(new Request("https://lic.example/v1/licenses/validate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ license_key: "LS-EXPIRED" }) }), env)).json();
+          assert.equal(expVal.valid, false);
+          assert.equal(expVal.license_key.status, "expired");
+          console.log("ED25519_HARDENED_PARITY_OK");
           MJS
